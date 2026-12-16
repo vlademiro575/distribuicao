@@ -1,4 +1,4 @@
-# DistribuiÃ§Ã£o de scripts
+# Distribuição de scripts
 
 RepositÃ³rio destinadoa distribuição de scripts de administação, monitoramento e manutenção de sistemas computacionais.
 
