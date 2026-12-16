@@ -1,14 +1,14 @@
-# Distribuição de scripts
+# DistribuiÃ§Ã£o de scripts
 
-Repositório destinadoa distribuição de scripts de administ�o, monitoramento e manutenção de sistemas computacionai
+RepositÃ³rio destinadoa distribuição de scripts de administação, monitoramento e manutenção de sistemas computacionais.
 
 ## Objetivos
 
 - Padronizar scripts de administração de sistemas.
 - Automatizar a distribuição e atualização dos scripts.
 - Garantir a integridade e a autenticidade dos arquivos distribuídos.
-- Permitir a utilização deiferentes provedores de hospedagem.
-- Manter as configuraçõs específicas de cada ambiente separadas dos scripts.
+- Permitir a utilização de diferentes provedores de hospedagem.
+- Manter as configurações específicas de cada ambiente separadas dos scripts.
 
 ## Plataformas previstas
 
@@ -16,6 +16,6 @@ Repositório destinadoa distribuição de scripts de administ�o, monitoramento e
 - Proxmox VE
 - pfSense
 
-## Situaço
+## Situação
 
 Projeto em desenvolvimento.
