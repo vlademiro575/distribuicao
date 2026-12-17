@@ -27,6 +27,7 @@ arquivo_protegido "$CONFIG" || erro "config.conf inseguro ou ausente"
 arquivo_protegido "$ARQUIVO_IDHOST" || erro "IDHOST inseguro ou ausente"
 
 unset PLATAFORMA DIRETORIO_ORIGEM DIRETORIO_DESTINO_BASE USUREMOTO IPREMOTO
+unset TAMANHO_MAXIMO_LOG IDADE_MAXIMA_LOG
 source "$CONFIG" || erro "Falha ao carregar config.conf"
 [ "${PLATAFORMA:-}" = debian ] || erro "PLATAFORMA deve ser debian (Debian/Ubuntu)"
 DIRETORIO_ORIGEM="${DIRETORIO_ORIGEM:-}"
@@ -38,6 +39,18 @@ DIRETORIO_ORIGEM="${DIRETORIO_ORIGEM:-}"
     "${USUREMOTO:-}" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ &&
     "${IPREMOTO:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] ||
     erro "Destino remoto invalido em config.conf"
+
+# Politica local: MiB inteiros (1 a 90) e janela de 1 a 3650 dias.
+# Valores ausentes usam os padroes seguros; valores invalidos interrompem.
+TAMANHO_MAXIMO_LOG="${TAMANHO_MAXIMO_LOG-20M}"
+IDADE_MAXIMA_LOG="${IDADE_MAXIMA_LOG-30}"
+[[ "$TAMANHO_MAXIMO_LOG" =~ ^[1-9][0-9]?M$ ]] &&
+    (( ${TAMANHO_MAXIMO_LOG%M} <= 90 )) ||
+    erro "TAMANHO_MAXIMO_LOG deve ser de 1M a 90M"
+[[ "$IDADE_MAXIMA_LOG" =~ ^[1-9][0-9]{0,3}$ ]] &&
+    (( IDADE_MAXIMA_LOG <= 3650 )) ||
+    erro "IDADE_MAXIMA_LOG deve ser de 1 a 3650 dias"
+LIMITE_BYTES=$(( ${TAMANHO_MAXIMO_LOG%M} * 1024 * 1024 ))
 
 IDHOST="$(cat "$ARQUIVO_IDHOST")" || erro "Falha ao ler IDHOST"
 [[ "$IDHOST" =~ ^[a-z0-9][a-z0-9-]*$ ]] || erro "IDHOST vazio ou invalido"
@@ -76,6 +89,45 @@ SSH_RSYNC="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=y
 STATUS=0
 PASTA_RELATORIO="$(mktemp -d "$BASE/coleta.XXXXXXXX")" || erro "Falha ao criar diretorio temporario"
 NOME_ARQUIVO="$PASTA_RELATORIO/${IDHOST}_$(date +%A).txt"
+INVENTARIO_LOGS="$PASTA_RELATORIO/.inventario-logs"
+LISTA_LOGS="$PASTA_RELATORIO/.lista-logs"
+
+# Inventariar apenas arquivos regulares, sem seguir links ou atravessar
+# outros sistemas de arquivos. Campos NUL preservam nomes com espacos e
+# quebras de linha; caminhos ficam relativos a /var/log.
+preparar_logs() {
+    local agora corte bytes mtime segundos caminho motivo
+    local selecionados=0 excluidos=0 total=0
+    agora="$(date +%s)" || return 1
+    corte=$(( agora - IDADE_MAXIMA_LOG * 86400 ))
+    printf '\n=== Politica de coleta de logs ===\n' || return 1
+    printf 'Limite por arquivo: %s (%s bytes)\nIdade maxima: %s dias (mtime)\n' \
+        "$TAMANHO_MAXIMO_LOG" "$LIMITE_BYTES" "$IDADE_MAXIMA_LOG" || return 1
+    find /var/log -xdev -type f -printf '%s\0%T@\0%P\0' > "$INVENTARIO_LOGS" || return 1
+    : > "$LISTA_LOGS" || return 1
+    while IFS= read -r -d '' bytes; do
+        IFS= read -r -d '' mtime && IFS= read -r -d '' caminho || return 1
+        segundos="${mtime%%.*}"
+        [[ "$bytes" =~ ^[0-9]+$ && "$segundos" =~ ^-?[0-9]+$ && -n "$caminho" ]] || return 1
+        motivo=""
+        if (( bytes > LIMITE_BYTES )); then
+            motivo="tamanho"
+        fi
+        if (( segundos <= corte )); then
+            motivo="${motivo:+$motivo e }idade"
+        fi
+        if [ -n "$motivo" ]; then
+            printf 'EXCLUIDO do envio: %q | %s bytes | motivo: %s\n' "$caminho" "$bytes" "$motivo" || return 1
+            (( excluidos += 1 ))
+        else
+            printf './%s\0' "$caminho" >> "$LISTA_LOGS" || return 1
+            (( selecionados += 1, total += bytes ))
+        fi
+    done < "$INVENTARIO_LOGS"
+    printf 'Selecionados: %s arquivo(s), %s bytes estimados\nExcluidos: %s arquivo(s)\n' \
+        "$selecionados" "$total" "$excluidos"
+}
+
 
 # Guardar o relatorio parcial mesmo se algum coletor falhar. Em ambientes
 # virtualizados o SMART pode nao estar disponivel; registrar o retorno.
@@ -90,18 +142,35 @@ NOME_ARQUIVO="$PASTA_RELATORIO/${IDHOST}_$(date +%A).txt"
             STATUS=1
         fi
     done
+    LOGS_OK=0
+    if preparar_logs; then
+        LOGS_OK=1
+    else
+        printf '\nERRO: Politica de logs nao aplicada; nenhum log sera enviado.\n'
+        STATUS=1
+    fi
 } > "$NOME_ARQUIVO" 2>&1 || erro "Falha ao gerar relatorio"
 
 # Diretorios remotos sao preparados no config. Sem comandos remotos
 # arbitrarios e sem exclusao de arquivos no destino.
 if rsync -tpv --chmod=F600 -e "$SSH_RSYNC" -- "$NOME_ARQUIVO" "${DESTINO_REMOTO}/"; then
-    rm -- "$NOME_ARQUIVO" && rmdir -- "$PASTA_RELATORIO" || STATUS=1
+    rm -- "$NOME_ARQUIVO" || STATUS=1
 else
     echo "ERRO: Relatorio preservado em $NOME_ARQUIVO" >&2
     STATUS=1
 fi
 
-rsync -rtv -e "$SSH_RSYNC" -- /var/log/ "${DESTINO_REMOTO}/logs/" || STATUS=1
+# Lista de arquivos (nao diretorios): nao usar -r nem --delete.
+# O max-size revalida o tamanho durante a preparacao da transferencia.
+if [ "$LOGS_OK" -eq 1 ] && [ -s "$LISTA_LOGS" ]; then
+    rsync -tv --from0 --files-from="$LISTA_LOGS" \
+        --max-size="$TAMANHO_MAXIMO_LOG" -e "$SSH_RSYNC" -- \
+        /var/log/ "${DESTINO_REMOTO}/logs/" || STATUS=1
+fi
+rm -f -- "$INVENTARIO_LOGS" "$LISTA_LOGS" || STATUS=1
+if [ ! -e "$NOME_ARQUIVO" ]; then
+    rmdir -- "$PASTA_RELATORIO" || STATUS=1
+fi
 
 # Apenas os dez programas gerenciados, nao a configuracao, chaves,
 # relatorios temporarios ou scripts locais particulares.
